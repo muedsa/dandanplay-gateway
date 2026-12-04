@@ -1,0 +1,12 @@
+# build artifacts
+/dist/
+/dandanplay-gateway
+/dandanplay-gateway.exe
+
+# local secrets
+.env
+.dev.vars
+*.env.local
+
+# logs
+*.log

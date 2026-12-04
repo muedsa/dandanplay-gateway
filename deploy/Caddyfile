@@ -1,0 +1,13 @@
+# Caddy 会自动申请并续期证书。把 ddp.example.com 换成你的域名，
+# DNS 解析指向这台 VPS，且 80/443 已放行。
+ddp.example.com {
+	encode zstd gzip
+
+	# Caddy 会自动追加 X-Forwarded-For / X-Forwarded-Proto。
+	reverse_proxy 127.0.0.1:8787
+
+	log {
+		output file /var/log/caddy/dandanplay-gateway.log
+		format json
+	}
+}
