@@ -11,7 +11,7 @@ proxy token，就能以与 `api.dandanplay.net` 完全相同的路径和参数�
                                     │
                                     ├─ /api/v2/* 全量转发（方法/路径/query/body/JWT 原样）
                                     ├─ 5 个常用只读接口：参数校验 + TTL 缓存
-                                    ├─ 每 token / 每 IP 令牌桶 + 每日上游预算
+                                    ├─ 每 token / 每 IP 令牌桶 + IP 封禁 + 每日上游预算
                                     └─ 弹幕 302 到 CDN：body 模式跟随后缓存，redirect 模式直接透传
 ```
 
@@ -154,13 +154,27 @@ curl -s -H "X-Proxy-Token: $TOKEN" "$BASE/healthz?detail=1"
 | 弹幕 | episodeId + withRelated + chConvert | 2h（redirect 模式 30s） |
 | 匹配 | 请求体 sha256 | 24h |
 
-同时有三道闸：
+同时有四道闸，从外到内：
 
-1. **每日上游预算** `DDP_DAILY_BUDGET`（默认 5000，按 UTC 日重置）。到线后缓存
-   继续命中，未命中返回 `429 BUDGET_EXHAUSTED`。建议设为后台配额上限的 70%~80%。
-2. **每 token 令牌桶**：默认 20 req/s、突发 60。注意 token 是所有客户端共享的，
+1. **静态黑名单** `DDP_IP_DENYLIST`：启动时加载，命中直接 `403 FORBIDDEN`，
+   连鉴权和限流都不过。用于手工封掉明确的滥用源。
+2. **自动封禁**：窗口内累计触发限流或鉴权失败达到阈值即封禁，默认首次 10 分钟，
+   24 小时内再犯翻倍，最长 1 小时。独立的 `..//` 之类非 clean 路径会**立即**封禁
+   ——正常客户端不会构造这种请求。封禁状态挂在聚合后的客户端前缀上
+   （IPv4 是 `/32`，IPv6 默认是 `/64`），所以换 IPv6 地址绕不过去。
+   默认**不封**回环与私有网段：反代配错时所有请求会塌缩成一个内网地址，封掉它
+   等于全站宕机，保持这个默认值就能退化成"只限流、不封禁"。
+3. **每 IP / 每前缀令牌桶**：默认 120 req/min、突发 60。限流键同样是聚合后的前缀。
+4. **每 token 令牌桶**：默认 20 req/s、突发 60。注意 token 是所有客户端共享的，
    所以这个值要按"整个应用的粗上限"来理解，不是单用户限额。
-3. **每 IP 令牌桶**：默认 120 req/min、突发 60，这才是防单点刷接口的闸门。
+
+最里面的兜底是**每日上游预算** `DDP_DAILY_BUDGET`（默认 5000，按 UTC 日重置）。
+到线后缓存继续命中，未命中返回 `429 BUDGET_EXHAUSTED`。建议设为后台配额上限的
+70%~80%。IP 层只负责把滥用变慢、变贵，真正限制损失的是这个预算。
+
+被封禁的客户端会收到 `403 IP_BANNED` 和 `Retry-After`。运维侧可以用
+`/healthz?detail=1` 看 `bans` 段：当前封禁数、累计封禁次数、以及最晚解封的
+前 8 个条目（含原因和击打次数）。
 
 弹弹play 从 **2026-06-25** 起启用项目分层与配额（基础 / 开源非商业 / 社区合作 /
 闭源 / 商业 / 企业），超出日或月限额会被限制调用；搜索、弹幕这类重接口另有异常
@@ -181,9 +195,20 @@ curl -s -H "X-Proxy-Token: $TOKEN" "$BASE/healthz?detail=1"
 | `DDP_PROXY_WRITES` | `0` | 允许 POST/PUT/PATCH/DELETE 透传（登录、发弹幕等） |
 | `DDP_MAX_BODY_KB` | `1024` | 透传请求体上限 |
 | `DDP_TRUST_PROXY` | `0` | 反代后面置 `1`，才会信任 `X-Forwarded-For` |
+| `DDP_TRUSTED_PROXY_CIDRS` | 空 | 只采信来自这些地址的 XFF；空 = 回环 + 私有网段 |
+| `DDP_IP_DENYLIST` | 空 | 永久封禁的 IP/CIDR，启动时加载 |
+| `DDP_IPV6_PREFIX` | `64` | IPv6 聚合前缀，同一 `/64` 视为一个客户端 |
+| `DDP_IP_BAN` | `1` | 是否启用自动封禁 |
+| `DDP_IP_BAN_WINDOW` | `10m` | 触发计数窗口 |
+| `DDP_IP_BAN_AFTER` | `30` | 窗口内限流次数达到即封禁，`0` 关闭该信号 |
+| `DDP_IP_BAN_AUTH_AFTER` | `50` | 窗口内 401 次数达到即封禁，`0` 关闭该信号 |
+| `DDP_IP_BAN_BASE` | `10m` | 首次封禁时长 |
+| `DDP_IP_BAN_MAX` | `1h` | 封禁时长上限（再犯按 2 倍递增） |
+| `DDP_IP_BAN_ENTRIES` | `20000` | 封禁表容量上限，满了淘汰最旧的未封禁项 |
+| `DDP_IP_BAN_PRIVATE` | `0` | 是否封禁回环/私有网段；保持 `0` 可避免反代配错时全站被封 |
 | `DDP_PER_TOKEN_RPS` | `20` | 每 token 每秒补充的令牌数（token 全体客户端共享） |
 | `DDP_PER_TOKEN_BURST` | `60` | 每 token 突发上限 |
-| `DDP_PER_IP_RPM` | `120` | 每 IP 每分钟请求数 |
+| `DDP_PER_IP_RPM` | `120` | 每 IP（IPv6 为每 `/64`）每分钟请求数 |
 | `DDP_DAILY_BUDGET` | `5000` | 每日上游请求预算，`0` 为不限 |
 | `DDP_CACHE_MB` | `64` | 缓存字节上限，`0` 关闭缓存 |
 | `DDP_CACHE_ENTRIES` | `512` | 缓存条目上限 |
@@ -296,6 +321,8 @@ Host 侧再按 episodeId 做一层本地缓存，是最省上游配额的做法�
 | --- | --- | --- |
 | 400 | `BAD_REQUEST` | 参数缺失/格式不对（含非法 episodeId、非法 query、非 clean 路径） |
 | 401 | `UNAUTHORIZED` | token 缺失或不匹配 |
+| 403 | `FORBIDDEN` | 地址在 `DDP_IP_DENYLIST` 里，静态拒绝 |
+| 403 | `IP_BANNED` | 自动封禁中，按 `Retry-After` 等待；不要立即重试，继续请求会延长封禁 |
 | 403 | `WRITES_DISABLED` | 写方法被 `DDP_PROXY_WRITES=0` 拦住 |
 | 404 | `NOT_FOUND` | 路由不存在，或上游资源不存在 |
 | 405 | `METHOD_NOT_ALLOWED` | 已知路由的方法不对，看 `Allow` 头 |
@@ -324,6 +351,16 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://api.dandanplay.net/swagger   #
 - `429 UPSTREAM_RATE_LIMIT`：上游触发配额或检测，调大 TTL、调小预算，别加并发。
 - `redirect` 模式下客户端拿到 `403`：CDN 链接过期或被客户端改写，切 `body`。
 - 所有请求都 `429 RATE_LIMITED`：检查 `DDP_TRUST_PROXY` 与反代是否覆盖 XFF。
+- 所有请求都 `403 IP_BANNED` 且日志里 `ip` 是反代的地址：说明
+  `DDP_TRUSTED_PROXY_CIDRS` 没覆盖反代，XFF 被忽略后全站共用了一个键。正常情况
+  下回环/私有地址默认不会被封（`DDP_IP_BAN_PRIVATE=0`），所以只有显式打开过这个
+  开关才会全站宕机。先补齐 CIDR、把开关调回 `0`，再重启清空封禁表。
+- 单个 IP 后面一批用户同时 `403 IP_BANNED`：多半是移动网络 CGNAT。调小
+  `DDP_IP_BAN_MAX`（比如 `15m`）并调大 `DDP_IP_BAN_AFTER`，或者把该网段加进
+  `DDP_TRUSTED_PROXY_CIDRS` 之外的白名单逻辑——当前版本没有白名单，只能靠延长
+  而不是加固封禁。
+- `..//` 一类请求会**立刻**触发封禁。如果反代或健康检查器改写了路径，它自己会被
+  封掉；把检查器来源放进 `DDP_IP_DENYLIST` 之外，或让它直连 `/healthz`。
 
 ## 安全与合规
 
@@ -334,10 +371,21 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://api.dandanplay.net/swagger   #
   客户端，并务必配好限流与预算。
 - 用户 JWT 只在请求期间透传，网关不落盘、不写日志；带 `Authorization` 的请求
   一律绕过缓存，并回 `Cache-Control: no-store`。
+- 每个请求记一行 `level=INFO msg="request"`，字段为 `method` / `path` / `status` /
+  `ms` / `ip` / `ipkey` / `token` / `cache`。**不记** query string、请求体、响应体、
+  `Authorization`、`X-Proxy-Token` 原文（只记 `tok_xxxxxxxx` 前缀）。上游网络
+  失败时 `err` 会剥掉 URL 只留底层原因，所以搜索关键词不会进日志。
+- `ip` 是精确地址，`ipkey` 是聚合后的限流键（IPv4 `/32`、IPv6 `/64`）。IP 属
+  个人信息，保留期由 journald 的 `SystemMaxUse` 决定；如果只做限流取证、不需要
+  逐地址审计，可以只留 `ipkey`（改一行，暂未做成开关）。
 - 跟随 CDN 302 时**不转发** `X-AppId` / `X-Signature` / `X-AppSecret`，只发
   `Accept` 与 `User-Agent`；有单测覆盖。
 - 客户端内置的 proxy token 在开源客户端里必然可见，它只防路人；真正的边界是
-  `/api/v2/` 前缀 + 限流 + 每日预算。
+  `/api/v2/` 前缀 + IP 封禁 + 限流 + 每日预算。
+- `X-Forwarded-For` 只从 `DDP_TRUSTED_PROXY_CIDRS` 内的对端采信。**反代必须覆盖
+  写 XFF**（`proxy_set_header X-Forwarded-For $remote_addr`），而不是追加——否则
+  客户端自带的 XFF 会被拼进来，既能伪造 IP 绕过封禁，也能让别人被封。
+- 封禁表在进程内，重启即清空。要把封禁熬过重启，用 `DDP_IP_DENYLIST` 固化。
 - 建议配置两个 `DDP_PROXY_TOKENS`（滚动更换），日志里只出现 `tok_xxxxxxxx` 前缀。
 - 上游返回 403 时不要重试；重试只会放大封禁风险。
 - 遵守[使用约定](https://doc.dandanplay.com/open/)：按需调用、必须缓存、禁止批量
@@ -345,7 +393,11 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://api.dandanplay.net/swagger   #
 
 ## 已知限制
 
-- 缓存与限流都在进程内，多实例之间不共享；要横向扩展需要换 Redis。
+- 缓存、限流与封禁表都在进程内，多实例之间不共享；要横向扩展需要换 Redis。
+- 封禁按客户端前缀计，IPv4 是 `/32`。移动网络的 CGNAT 会让一个出口 IP 对应很多
+  真实用户，封禁会连带误伤——所以默认时长保守（10 分钟起、最长 1 小时），并把
+  每日预算作为真正的兜底。
+- 没有白名单：被误封的网段只能等它过期，或用 `DDP_IP_DENYLIST` 之外的手段处理。
 - 没有 singleflight，冷启动时同一集并发未命中可能重复回源（可接受，必要时加）。
   弹幕下载并发由 `DDP_COMMENT_CONCURRENCY` 挡住，超出的请求排队 5 秒后 503。
 - 每日预算按 UTC 零点重置，与弹弹play 后台的重置时刻可能不一致，留 20% 余量。
@@ -359,7 +411,9 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://api.dandanplay.net/swagger   #
 go test ./...
 ```
 
-20 个用例覆盖：签名参考向量、鉴权、搜索缓存、路径与 query 原样透传、方法限制、
+30 个用例覆盖：签名参考向量、鉴权、搜索缓存、路径与 query 原样透传、方法限制、
 bangumi 转发、match 转发、弹幕 body/redirect、上游 403 映射、限流、每日预算、
-全量转发、写开关与 JWT 透传、路径穿越与非法前缀拦截、未知路由、非法 ID。上游与
-CDN 都是本地 `httptest`，不消耗弹弹play 配额。
+全量转发、写开关与 JWT 透传、路径穿越与非法前缀拦截、未知路由、非法 ID；
+另含 IP 前缀归一化、静态黑名单、限流触发自动封禁、非 clean 路径立即封禁、
+XFF 在可信/不可信对端下的不同行为、封禁时长递增、回环地址不被封禁、
+上游失败日志不含 query。上游与 CDN 都是本地 `httptest`，不消耗弹弹play 配额。

@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -606,4 +609,355 @@ func readAll(t *testing.T, r io.Reader) string {
 		t.Fatalf("read body: %v", err)
 	}
 	return string(b)
+}
+
+func mustPrefix(t *testing.T, s string) *netip.Prefix {
+	t.Helper()
+	p, err := parsePrefix(s)
+	if err != nil {
+		t.Fatalf("parsePrefix(%q): %v", s, err)
+	}
+	return &p
+}
+
+// apiErrorCode consumes the response body, so callers must not read it again.
+func apiErrorCode(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	var payload apiError
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	return payload.ErrorCode
+}
+
+func mustGetHeaders(t *testing.T, target, token string, headers map[string]string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if token != "" {
+		req.Header.Set("X-Proxy-Token", token)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	return resp
+}
+
+func TestClientPrefixNormalisation(t *testing.T) {
+	cases := []struct {
+		in   string
+		bits int
+		want string
+	}{
+		{"203.0.113.7", 64, "203.0.113.7/32"},
+		{"::ffff:203.0.113.7", 64, "203.0.113.7/32"},
+		{"2001:db8:abcd:1234::1", 64, "2001:db8:abcd:1234::/64"},
+		{"2001:db8:abcd:1234::1", 48, "2001:db8:abcd::/48"},
+		{"2001:db8:abcd:1234::1", 128, "2001:db8:abcd:1234::1/128"},
+		{"2001:db8:abcd:1234::1", 0, "2001:db8:abcd:1234::/64"},
+	}
+
+	for _, tc := range cases {
+		addr, err := netip.ParseAddr(tc.in)
+		if err != nil {
+			t.Fatalf("ParseAddr(%q): %v", tc.in, err)
+		}
+		if got := clientPrefix(addr, tc.bits).String(); got != tc.want {
+			t.Errorf("clientPrefix(%q, %d) = %q, want %q", tc.in, tc.bits, got, tc.want)
+		}
+	}
+}
+
+func TestStaticDenylistBlocksEverything(t *testing.T) {
+	env := startTestGateway(t, func(c *config) {
+		c.ipDenylist = []*netip.Prefix{mustPrefix(t, "127.0.0.1/32")}
+	})
+
+	resp := mustGet(t, env.gateway.URL+"/healthz", "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", resp.StatusCode)
+	}
+	if code := apiErrorCode(t, resp); code != "FORBIDDEN" {
+		t.Fatalf("errorCode = %q, want FORBIDDEN", code)
+	}
+}
+
+func TestAutoBanAfterRepeatedRateLimits(t *testing.T) {
+	env := startTestGateway(t, func(c *config) {
+		c.perIPRPM = 1 // the token bucket clamps to a burst of 5
+		c.ipBanAfter = 3
+		c.ipBanAuthAfter = 0
+		c.ipBanBase = time.Minute
+		c.ipBanPrivate = true // the test client is loopback
+	})
+
+	banned := false
+	for i := 0; i < 15 && !banned; i++ {
+		resp := mustGet(t, fmt.Sprintf("%s/api/v2/search/anime?keyword=k%d", env.gateway.URL, i), testToken)
+		status := resp.StatusCode
+		code := ""
+		if status != http.StatusOK {
+			code = apiErrorCode(t, resp)
+		}
+		resp.Body.Close()
+
+		switch status {
+		case http.StatusForbidden:
+			if code != "IP_BANNED" {
+				t.Fatalf("403 errorCode = %q, want IP_BANNED", code)
+			}
+			if resp.Header.Get("Retry-After") == "" {
+				t.Fatal("banned response is missing Retry-After")
+			}
+			banned = true
+		case http.StatusOK, http.StatusTooManyRequests:
+		default:
+			t.Fatalf("request %d: unexpected status %d", i, status)
+		}
+	}
+
+	if !banned {
+		t.Fatal("address was never banned despite repeatedly exhausting a 5-token bucket")
+	}
+}
+
+func TestInvalidPathBansImmediately(t *testing.T) {
+	env := startTestGateway(t, func(c *config) {
+		c.ipBanPrivate = true // the test client is loopback
+	})
+
+	// Unclean paths under /api/v2/ are a traversal probe, not user traffic.
+	probe := mustGet(t, env.gateway.URL+"/api/v2/../v1/login", testToken)
+	probe.Body.Close()
+	if probe.StatusCode != http.StatusBadRequest {
+		t.Fatalf("probe status = %d, want 400", probe.StatusCode)
+	}
+
+	next := mustGet(t, env.gateway.URL+"/api/v2/search/anime?keyword=a", testToken)
+	status := next.StatusCode
+	code := ""
+	if status != http.StatusOK {
+		code = apiErrorCode(t, next)
+	}
+	next.Body.Close()
+
+	if status != http.StatusForbidden {
+		t.Fatalf("status after traversal probe = %d, want 403", status)
+	}
+	if code != "IP_BANNED" {
+		t.Fatalf("errorCode = %q, want IP_BANNED", code)
+	}
+}
+
+func TestForwardedForIgnoredFromUntrustedPeer(t *testing.T) {
+	env := startTestGateway(t, func(c *config) {
+		c.trustProxy = true
+		// The test client dials from 127.0.0.1, which is deliberately not in
+		// this list, so X-Forwarded-For must be ignored.
+		c.trustedProxyNets = []*netip.Prefix{mustPrefix(t, "10.0.0.0/8")}
+		c.perIPRPM = 1
+		c.ipBanAfter = 2
+		c.ipBanAuthAfter = 0
+		c.ipBanBase = time.Minute
+		c.ipBanPrivate = true // the test client is loopback
+	})
+
+	banned := false
+	for i := 0; i < 20 && !banned; i++ {
+		resp := mustGetHeaders(t,
+			fmt.Sprintf("%s/api/v2/search/anime?keyword=x%d", env.gateway.URL, i), testToken,
+			map[string]string{"X-Forwarded-For": fmt.Sprintf("198.51.100.%d", i)})
+		status := resp.StatusCode
+		code := ""
+		if status != http.StatusOK {
+			code = apiErrorCode(t, resp)
+		}
+		resp.Body.Close()
+
+		switch status {
+		case http.StatusForbidden:
+			if code != "IP_BANNED" {
+				t.Fatalf("errorCode = %q, want IP_BANNED", code)
+			}
+			banned = true
+		case http.StatusOK, http.StatusTooManyRequests:
+		default:
+			t.Fatalf("request %d: unexpected status %d", i, status)
+		}
+	}
+
+	if !banned {
+		t.Fatal("a spoofed X-Forwarded-For let the caller rotate out of its ban; the header must be ignored for an untrusted peer")
+	}
+}
+
+func TestForwardedForHonouredFromTrustedPeer(t *testing.T) {
+	env := startTestGateway(t, func(c *config) {
+		c.trustProxy = true
+		c.trustedProxyNets = []*netip.Prefix{mustPrefix(t, "127.0.0.0/8")}
+		c.perIPRPM = 1
+		c.ipBanAfter = 1
+		c.ipBanAuthAfter = 0
+		c.ipBanBase = time.Minute
+		c.ipBanPrivate = true // keep the rail out of the way so this tests XFF routing
+	})
+
+	for i := 0; i < 10; i++ {
+		resp := mustGetHeaders(t,
+			fmt.Sprintf("%s/api/v2/search/anime?keyword=y%d", env.gateway.URL, i), testToken,
+			map[string]string{"X-Forwarded-For": fmt.Sprintf("203.0.113.%d", i)})
+		status := resp.StatusCode
+		code := ""
+		if status != http.StatusOK {
+			code = apiErrorCode(t, resp)
+		}
+		resp.Body.Close()
+
+		if status == http.StatusForbidden {
+			t.Fatalf("request %d: distinct forwarded addresses must not share a ban (%s)", i, code)
+		}
+	}
+}
+
+func TestBanEscalatesOnRepeatOffence(t *testing.T) {
+	store := newBanStore(config{
+		ipBanEnabled:   true,
+		ipBanWindow:    time.Minute,
+		ipBanAfter:     1,
+		ipBanAuthAfter: 0,
+		ipBanBase:      10 * time.Minute,
+		ipBanMax:       time.Hour,
+		ipBanEntries:   16,
+	})
+
+	const key = "203.0.113.9/32"
+
+	store.NoteRateLimited(key)
+	first, ok := store.Banned(key)
+	if !ok {
+		t.Fatal("first offence did not produce a ban")
+	}
+	firstTTL := time.Until(first)
+
+	// Simulate the ban expiring and the same prefix coming straight back.
+	store.mu.Lock()
+	store.states[key].bannedUntil = time.Now().Add(-time.Second)
+	store.states[key].windowStart = time.Now().Add(-time.Second)
+	store.mu.Unlock()
+
+	store.NoteRateLimited(key)
+	second, ok := store.Banned(key)
+	if !ok {
+		t.Fatal("second offence did not produce a ban")
+	}
+	if secondTTL := time.Until(second); secondTTL <= firstTTL {
+		t.Fatalf("repeat offence did not escalate: first=%s second=%s", firstTTL, secondTTL)
+	}
+	if third := time.Until(second); third > time.Hour {
+		t.Fatalf("ban %s exceeds DDP_IP_BAN_MAX", third)
+	}
+}
+
+// A broken reverse proxy collapses every client into one loopback address.
+// Banning that would take the whole service down, so the store must refuse and
+// leave the caller on rate limiting only.
+func TestLoopbackIsNeverBannedByDefault(t *testing.T) {
+	env := startTestGateway(t, func(c *config) {
+		c.perIPRPM = 1
+		c.ipBanAfter = 2
+		c.ipBanAuthAfter = 0
+		c.ipBanBase = time.Minute
+	})
+
+	for i := 0; i < 12; i++ {
+		resp := mustGet(t, fmt.Sprintf("%s/api/v2/search/anime?keyword=z%d", env.gateway.URL, i), testToken)
+		status := resp.StatusCode
+		code := ""
+		if status != http.StatusOK {
+			code = apiErrorCode(t, resp)
+		}
+		resp.Body.Close()
+
+		if status != http.StatusOK && status != http.StatusTooManyRequests {
+			t.Fatalf("request %d: status %d (%s); loopback must never be banned", i, status, code)
+		}
+	}
+}
+
+// syncBuffer lets the handler goroutine write while the test goroutine reads.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (w *syncBuffer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *syncBuffer) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestUpstreamErrDropsURLQuery(t *testing.T) {
+	cause := errors.New("dial tcp 127.0.0.1:1: connect: connection refused")
+	wrapped := &url.Error{
+		Op:  "Get",
+		URL: "https://api.example.test/api/v2/search/episodes?anime=secret-keyword",
+		Err: cause,
+	}
+
+	got := upstreamErr(wrapped)
+	if strings.Contains(got.Error(), "secret-keyword") {
+		t.Fatalf("upstream error still carries the query string: %v", got)
+	}
+	if !strings.Contains(got.Error(), "connection refused") {
+		t.Fatalf("upstream error lost the underlying cause: %v", got)
+	}
+	if plain := upstreamErr(cause); plain != cause {
+		t.Fatalf("non-url errors must pass through unchanged, got %v", plain)
+	}
+}
+
+// Search terms are user content. A transport failure used to log the whole
+// upstream URL, query string included, so the keyword ended up in journald.
+func TestUpstreamFailureLogOmitsQuery(t *testing.T) {
+	var logs syncBuffer
+
+	cfg := testConfig("http://127.0.0.1:1") // nothing listens here
+	srv, err := newServer(cfg, newLogger(&logs, "debug"))
+	if err != nil {
+		t.Fatalf("newServer: %v", err)
+	}
+	gateway := httptest.NewServer(srv)
+	defer gateway.Close()
+
+	resp := mustGet(t, gateway.URL+"/api/v2/search/episodes?anime=secret-keyword&episode=12", testToken)
+	status := resp.StatusCode
+	resp.Body.Close()
+	if status != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", status)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(logs.String(), "upstream call failed") {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected an upstream failure log line, got:\n%s", logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if out := logs.String(); strings.Contains(out, "secret-keyword") {
+		t.Fatalf("log leaked the query string:\n%s", out)
+	}
 }

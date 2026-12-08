@@ -24,10 +24,12 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,8 +87,24 @@ type config struct {
 	commentConcurrency int
 
 	trustProxy            bool
+	trustedProxyNets      []*netip.Prefix
 	allowPrivateRedirects bool
 	logLevel              string
+
+	// Address normalisation and blocking. IPv6 clients routinely control a
+	// whole /64, so rate limits and bans are keyed by the masked prefix rather
+	// than by the individual address.
+	ipv6PrefixLen int
+	ipDenylist    []*netip.Prefix
+
+	ipBanEnabled   bool
+	ipBanWindow    time.Duration
+	ipBanAfter     int
+	ipBanAuthAfter int
+	ipBanBase      time.Duration
+	ipBanMax       time.Duration
+	ipBanEntries   int
+	ipBanPrivate   bool
 
 	proxyAll     bool
 	proxyWrites  bool
@@ -115,6 +133,16 @@ func defaultConfig() config {
 		maxMatchBytes:   64 << 10,
 
 		commentConcurrency: 8,
+
+		ipv6PrefixLen: 64,
+
+		ipBanEnabled:   true,
+		ipBanWindow:    10 * time.Minute,
+		ipBanAfter:     30,
+		ipBanAuthAfter: 50,
+		ipBanBase:      10 * time.Minute,
+		ipBanMax:       time.Hour,
+		ipBanEntries:   20000,
 
 		proxyAll:     true,
 		proxyWrites:  false,
@@ -225,6 +253,29 @@ func loadConfig() (config, error) {
 	cfg.maxItems = intVal("DDP_CACHE_ENTRIES", cfg.maxItems)
 	cfg.cacheBytes = int64Val("DDP_CACHE_MB", cfg.cacheBytes>>20) << 20
 
+	cfg.ipv6PrefixLen = intVal("DDP_IPV6_PREFIX", cfg.ipv6PrefixLen)
+
+	trusted, err := envPrefixList("DDP_TRUSTED_PROXY_CIDRS")
+	if err != nil {
+		bad("DDP_TRUSTED_PROXY_CIDRS: %v", err)
+	}
+	cfg.trustedProxyNets = trusted
+
+	denied, err := envPrefixList("DDP_IP_DENYLIST")
+	if err != nil {
+		bad("DDP_IP_DENYLIST: %v", err)
+	}
+	cfg.ipDenylist = denied
+
+	cfg.ipBanEnabled = boolVal("DDP_IP_BAN", cfg.ipBanEnabled)
+	cfg.ipBanWindow = durVal("DDP_IP_BAN_WINDOW", cfg.ipBanWindow)
+	cfg.ipBanAfter = intVal("DDP_IP_BAN_AFTER", cfg.ipBanAfter)
+	cfg.ipBanAuthAfter = intVal("DDP_IP_BAN_AUTH_AFTER", cfg.ipBanAuthAfter)
+	cfg.ipBanBase = durVal("DDP_IP_BAN_BASE", cfg.ipBanBase)
+	cfg.ipBanMax = durVal("DDP_IP_BAN_MAX", cfg.ipBanMax)
+	cfg.ipBanEntries = intVal("DDP_IP_BAN_ENTRIES", cfg.ipBanEntries)
+	cfg.ipBanPrivate = boolVal("DDP_IP_BAN_PRIVATE", cfg.ipBanPrivate)
+
 	cfg.maxJSONBytes = int64Val("DDP_MAX_JSON_MB", cfg.maxJSONBytes>>20) << 20
 	cfg.maxCommentBytes = int64Val("DDP_MAX_COMMENT_MB", cfg.maxCommentBytes>>20) << 20
 	cfg.maxMatchBytes = int64Val("DDP_MAX_MATCH_KB", cfg.maxMatchBytes>>10) << 10
@@ -264,6 +315,26 @@ func loadConfig() (config, error) {
 	if cfg.maxBodyBytes < 1024 {
 		bad("DDP_MAX_BODY_KB is too small")
 	}
+	if cfg.ipv6PrefixLen < 1 || cfg.ipv6PrefixLen > 128 {
+		bad("DDP_IPV6_PREFIX must be between 1 and 128, got %d", cfg.ipv6PrefixLen)
+	}
+	if cfg.ipBanEnabled {
+		if cfg.ipBanAfter < 1 && cfg.ipBanAuthAfter < 1 {
+			bad("DDP_IP_BAN_AFTER and DDP_IP_BAN_AUTH_AFTER cannot both be 0 while DDP_IP_BAN=1")
+		}
+		if cfg.ipBanWindow <= 0 {
+			bad("DDP_IP_BAN_WINDOW must be > 0")
+		}
+		if cfg.ipBanBase <= 0 {
+			bad("DDP_IP_BAN_BASE must be > 0")
+		}
+		if cfg.ipBanMax < cfg.ipBanBase {
+			bad("DDP_IP_BAN_MAX (%s) must be >= DDP_IP_BAN_BASE (%s)", cfg.ipBanMax, cfg.ipBanBase)
+		}
+		if cfg.ipBanEntries < 1 {
+			bad("DDP_IP_BAN_ENTRIES must be >= 1")
+		}
+	}
 
 	if len(problems) > 0 {
 		return cfg, errors.New(strings.Join(problems, "; "))
@@ -281,6 +352,78 @@ func envList(key string) []string {
 	for _, p := range parts {
 		if p = strings.TrimSpace(p); p != "" {
 			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// envPrefixList parses a comma-separated list of addresses and CIDR blocks.
+// A bare address becomes a single-host prefix so both forms can live in the
+// same allow/deny list.
+func envPrefixList(key string) ([]*netip.Prefix, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil, nil
+	}
+	var out []*netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		p, err := parsePrefix(part)
+		if err != nil {
+			return nil, fmt.Errorf("%q: %w", part, err)
+		}
+		out = append(out, &p)
+	}
+	return out, nil
+}
+
+func parsePrefix(s string) (netip.Prefix, error) {
+	if strings.Contains(s, "/") {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return netip.Prefix{}, err
+		}
+		return p.Masked(), nil
+	}
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	a = a.Unmap()
+	return netip.PrefixFrom(a, a.BitLen()), nil
+}
+
+// clientPrefix masks an address down to the unit that a client actually
+// controls: a single IPv4 host, or an IPv6 /64 (one subscriber). Without this,
+// an IPv6 client can rotate host bits and evade every per-IP limit and ban.
+func clientPrefix(a netip.Addr, v6Bits int) netip.Prefix {
+	if !a.IsValid() {
+		return netip.Prefix{}
+	}
+	a = a.Unmap()
+	if a.Is4() {
+		return netip.PrefixFrom(a, 32)
+	}
+	if v6Bits < 1 || v6Bits > 128 {
+		v6Bits = 64
+	}
+	return netip.PrefixFrom(a, v6Bits).Masked()
+}
+
+// defaultTrustedProxies covers the usual "reverse proxy on the same host or
+// the same private network" deployment. Anything else has to be listed
+// explicitly, otherwise a direct client could forge X-Forwarded-For and
+// either evade a ban or get somebody else banned.
+func defaultTrustedProxies() []*netip.Prefix {
+	const raw = "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,169.254.0.0/16,fe80::/10"
+	var out []*netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		if p, err := netip.ParsePrefix(part); err == nil {
+			p = p.Masked()
+			out = append(out, &p)
 		}
 	}
 	return out
@@ -411,6 +554,8 @@ type server struct {
 	tokenLimiter *rateLimiter
 	ipLimiter    *rateLimiter
 	budget       *dailyBudget
+	bans         *banStore
+	trustedProxy []*netip.Prefix
 	commentSem   chan struct{}
 	started      time.Time
 }
@@ -440,6 +585,13 @@ func newServer(cfg config, lg *logger) (*server, error) {
 		ipBurst = 5
 	}
 
+	trusted := cfg.trustedProxyNets
+	if cfg.trustProxy && len(trusted) == 0 {
+		trusted = defaultTrustedProxies()
+		lg.Info("DDP_TRUSTED_PROXY_CIDRS is empty; trusting loopback and private ranges for X-Forwarded-For",
+			"ranges", "127.0.0.0/8, ::1/128, 10/8, 172.16/12, 192.168/16, fc00::/7, 169.254/16, fe80::/10")
+	}
+
 	return &server{
 		cfg:    cfg,
 		logger: lg,
@@ -453,6 +605,8 @@ func newServer(cfg config, lg *logger) (*server, error) {
 		tokenLimiter: newRateLimiter(cfg.perTokenRPS, float64(cfg.perTokenBurst)),
 		ipLimiter:    newRateLimiter(float64(cfg.perIPRPM)/60.0, float64(ipBurst)),
 		budget:       newDailyBudget(cfg.dailyBudget),
+		bans:         newBanStore(cfg),
+		trustedProxy: trusted,
 		commentSem:   make(chan struct{}, cfg.commentConcurrency),
 		started:      time.Now(),
 	}, nil
@@ -461,8 +615,10 @@ func newServer(cfg config, lg *logger) (*server, error) {
 func (s *server) background(ctx context.Context) {
 	cacheTick := time.NewTicker(10 * time.Minute)
 	limitTick := time.NewTicker(5 * time.Minute)
+	banTick := time.NewTicker(time.Minute)
 	defer cacheTick.Stop()
 	defer limitTick.Stop()
+	defer banTick.Stop()
 
 	for {
 		select {
@@ -473,6 +629,8 @@ func (s *server) background(ctx context.Context) {
 		case <-limitTick.C:
 			s.ipLimiter.Sweep(15 * time.Minute)
 			s.tokenLimiter.Sweep(15 * time.Minute)
+		case <-banTick.C:
+			s.bans.Sweep()
 		}
 	}
 }
@@ -480,6 +638,8 @@ func (s *server) background(ctx context.Context) {
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	tokenLabel := ""
+	clientAddr := s.clientAddr(r)
+	clientKey := clientPrefix(clientAddr, s.cfg.ipv6PrefixLen).String()
 	lw := &logWriter{ResponseWriter: w, status: http.StatusOK}
 
 	defer func() {
@@ -489,16 +649,37 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				s.writeAPIError(lw, http.StatusInternalServerError, "INTERNAL", "internal error")
 			}
 		}
+		ip := clientAddr.String()
+		if !clientAddr.IsValid() {
+			ip = r.RemoteAddr
+		}
 		s.logger.Info("request",
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", lw.status,
 			"ms", time.Since(start).Milliseconds(),
-			"ip", s.clientIP(r),
+			"ip", ip,
+			"ipkey", clientKey,
 			"token", tokenLabel,
 			"cache", lw.Header().Get("X-Cache"),
 		)
 	}()
+
+	// Blocking happens before anything else so that banned addresses cannot
+	// consume the token bucket, the daily budget or even a log line per attempt.
+	if s.denied(clientAddr) {
+		s.writeAPIError(lw, http.StatusForbidden, "FORBIDDEN", "this address is not allowed")
+		return
+	}
+	if until, banned := s.bans.Banned(clientKey); banned {
+		wait := int(time.Until(until).Seconds()) + 1
+		if wait < 1 {
+			wait = 1
+		}
+		lw.Header().Set("Retry-After", strconv.Itoa(wait))
+		s.writeAPIError(lw, http.StatusForbidden, "IP_BANNED", "temporarily blocked for abusive traffic")
+		return
+	}
 
 	if r.URL.Path == "/healthz" {
 		s.handleHealth(lw, r)
@@ -507,12 +688,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	token, ok := s.authenticate(r)
 	if !ok {
+		s.bans.NoteAuthFailure(clientKey)
 		s.writeAPIError(lw, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid proxy token")
 		return
 	}
 	tokenLabel = token
 
-	if !s.ipLimiter.Allow(s.clientIP(r)) || !s.tokenLimiter.Allow(token) {
+	if !s.ipLimiter.Allow(clientKey) || !s.tokenLimiter.Allow(token) {
+		s.bans.NoteRateLimited(clientKey)
 		lw.Header().Set("Retry-After", "1")
 		s.writeAPIError(lw, http.StatusTooManyRequests, "RATE_LIMITED", "too many requests, retry shortly")
 		return
@@ -548,6 +731,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !validProxyPath(r.URL.Path) {
+		// Unclean paths under /api/v2/ are only produced by people probing for
+		// traversal. No legitimate client of this gateway ever builds one, so
+		// treat it as a hard signal rather than a rate-limit strike.
+		s.bans.BanNow(clientKey, "invalid_path")
 		s.writeAPIError(lw, http.StatusBadRequest, "BAD_REQUEST", "invalid upstream path")
 		return
 	}
@@ -586,6 +773,8 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		payload["upstream"] = s.cfg.upstreamBase
 		payload["budget"] = map[string]any{"used": used, "limit": limit, "utcDay": day}
 		payload["cache"] = s.cache.Stats()
+		payload["bans"] = s.bans.Stats()
+		payload["denylist"] = len(s.cfg.ipDenylist)
 	}
 	s.writeJSON(w, http.StatusOK, payload)
 }
@@ -949,7 +1138,23 @@ func (s *server) doUpstream(ctx context.Context, ur upstreamRequest) (*http.Resp
 	if ur.authorization != "" && !s.isProxyToken(ur.authorization) {
 		req.Header.Set("Authorization", ur.authorization)
 	}
-	return s.client.Do(req)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, upstreamErr(err)
+	}
+	return resp, nil
+}
+
+// upstreamErr drops the request URL from transport failures. net/http wraps them
+// in *url.Error, whose message carries the full URL — including the query
+// string, which holds user-supplied search terms. The path is logged separately,
+// so the URL is never needed.
+func upstreamErr(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
 }
 
 func (s *server) proxyJSON(w http.ResponseWriter, r *http.Request, key, path string, q url.Values, reqBody []byte, ttl time.Duration) {
@@ -1064,7 +1269,7 @@ func (s *server) fetchComment(ctx context.Context, path string, q url.Values, mo
 		req.Header.Set("User-Agent", s.cfg.userAgent)
 		resp, err = s.client.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, upstreamErr(err)
 		}
 		current = next
 	}
@@ -1251,25 +1456,58 @@ func (s *server) isProxyToken(value string) bool {
 	return false
 }
 
-func (s *server) clientIP(r *http.Request) string {
-	if s.cfg.trustProxy {
-		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-			if idx := strings.IndexByte(forwarded, ','); idx >= 0 {
-				forwarded = forwarded[:idx]
-			}
-			if ip := strings.TrimSpace(forwarded); ip != "" {
-				return ip
-			}
-		}
-		if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
-			return realIP
-		}
+// clientAddr resolves the address to bill. X-Forwarded-For is only honoured
+// when the TCP peer is a configured proxy; otherwise a direct client could
+// forge the header to dodge its own ban or to get somebody else blocked.
+func (s *server) clientAddr(r *http.Request) netip.Addr {
+	remote := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		remote = host
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	addr, err := netip.ParseAddr(strings.TrimSpace(remote))
 	if err != nil {
-		return r.RemoteAddr
+		return netip.Addr{}
 	}
-	return host
+	addr = addr.Unmap()
+	if !s.cfg.trustProxy || !s.isTrustedProxy(addr) {
+		return addr
+	}
+
+	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
+		if idx := strings.IndexByte(forwarded, ','); idx >= 0 {
+			forwarded = forwarded[:idx]
+		}
+		if a, err := netip.ParseAddr(strings.TrimSpace(forwarded)); err == nil {
+			return a.Unmap()
+		}
+	}
+	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+		if a, err := netip.ParseAddr(realIP); err == nil {
+			return a.Unmap()
+		}
+	}
+	return addr
+}
+
+func (s *server) isTrustedProxy(a netip.Addr) bool {
+	for _, p := range s.trustedProxy {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *server) denied(a netip.Addr) bool {
+	if !a.IsValid() {
+		return false
+	}
+	for _, p := range s.cfg.ipDenylist {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
 }
 
 func shortHash(s string) string {
@@ -1574,6 +1812,275 @@ func (l *rateLimiter) Sweep(idle time.Duration) {
 		if b.last.Before(cutoff) {
 			delete(l.buckets, key)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// IP ban list
+// ---------------------------------------------------------------------------
+
+// ipState is keyed by the masked client prefix (a /32 for IPv4, normally a /64
+// for IPv6). Counters and the ban live in one record so that a prefix which
+// reoffends after a ban expires keeps its strike count and gets a longer ban.
+type ipState struct {
+	windowStart time.Time
+	rateHits    int
+	authHits    int
+	bannedUntil time.Time
+	strikes     int
+	reason      string
+}
+
+type banStore struct {
+	mu           sync.Mutex
+	states       map[string]*ipState
+	enabled      bool
+	window       time.Duration
+	after        int
+	authAfter    int
+	base         time.Duration
+	maxTTL       time.Duration
+	max          int
+	allowPrivate bool
+	total        atomic.Int64
+}
+
+// banRetention is how long an expired ban is remembered before its strike
+// count resets. Anything abusive that comes back within a day is treated as the
+// same offender and banned for longer.
+const banRetention = 24 * time.Hour
+
+func newBanStore(cfg config) *banStore {
+	return &banStore{
+		states:       make(map[string]*ipState),
+		enabled:      cfg.ipBanEnabled,
+		window:       cfg.ipBanWindow,
+		after:        cfg.ipBanAfter,
+		authAfter:    cfg.ipBanAuthAfter,
+		base:         cfg.ipBanBase,
+		maxTTL:       cfg.ipBanMax,
+		max:          cfg.ipBanEntries,
+		allowPrivate: cfg.ipBanPrivate,
+	}
+}
+
+// unbannable reports whether key falls in a range this process refuses to
+// block. A misconfigured reverse proxy — or a missing DDP_TRUSTED_PROXY_CIDRS —
+// collapses every client into one loopback or private address, and banning that
+// would take the whole service down for every user. Rate limiting still applies,
+// so the failure mode is painful but self-healing instead of total.
+func (b *banStore) unbannable(key string) bool {
+	if b.allowPrivate {
+		return false
+	}
+	p, err := netip.ParsePrefix(key)
+	if err != nil {
+		return false
+	}
+	a := p.Addr()
+	return a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsUnspecified()
+}
+
+// Banned reports whether key is currently blocked and until when.
+func (b *banStore) Banned(key string) (time.Time, bool) {
+	if !b.enabled || key == "" {
+		return time.Time{}, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.states[key]
+	if st == nil || !st.bannedUntil.After(time.Now()) {
+		return time.Time{}, false
+	}
+	return st.bannedUntil, true
+}
+
+// NoteRateLimited records one rejected request for key and reports whether that
+// pushed the prefix over the threshold.
+func (b *banStore) NoteRateLimited(key string) bool { return b.note(key, false) }
+
+// NoteAuthFailure records one 401 for key. This catches token guessing, which
+// never trips the rate limiter because it fails first.
+func (b *banStore) NoteAuthFailure(key string) bool { return b.note(key, true) }
+
+// BanNow blocks key immediately. Used for signals that no legitimate client can
+// produce, such as an unclean proxy path.
+func (b *banStore) BanNow(key, reason string) {
+	if !b.enabled || key == "" || b.unbannable(key) {
+		return
+	}
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st, ok := b.states[key]
+	if !ok {
+		if st = b.allocLocked(key, now); st == nil {
+			return
+		}
+	}
+	if st.bannedUntil.After(now) {
+		return
+	}
+	b.banLocked(st, reason, now)
+}
+
+func (b *banStore) note(key string, auth bool) bool {
+	if !b.enabled || key == "" || b.unbannable(key) {
+		return false
+	}
+	limit := b.after
+	if auth {
+		limit = b.authAfter
+	}
+	if limit < 1 {
+		return false
+	}
+
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	st, ok := b.states[key]
+	if !ok {
+		if st = b.allocLocked(key, now); st == nil {
+			return false
+		}
+	}
+
+	// Sliding window: counters restart once the window has elapsed, so a slow
+	// trickle of failures never accumulates into a ban.
+	if now.Sub(st.windowStart) > b.window {
+		st.windowStart = now
+		st.rateHits = 0
+		st.authHits = 0
+	}
+
+	hits := 0
+	if auth {
+		st.authHits++
+		hits = st.authHits
+	} else {
+		st.rateHits++
+		hits = st.rateHits
+	}
+	if hits < limit {
+		return false
+	}
+
+	reason := "rate_limit_abuse"
+	if auth {
+		reason = "auth_failure_abuse"
+	}
+	b.banLocked(st, reason, now)
+	return true
+}
+
+// allocLocked creates a state entry, evicting one idle record when the table is
+// full. It fails open rather than growing without bound.
+func (b *banStore) allocLocked(key string, now time.Time) *ipState {
+	if len(b.states) >= b.max {
+		evicted := false
+		for k, v := range b.states {
+			if !v.bannedUntil.After(now) {
+				delete(b.states, k)
+				evicted = true
+				break
+			}
+		}
+		if !evicted {
+			return nil
+		}
+	}
+	st := &ipState{windowStart: now}
+	b.states[key] = st
+	return st
+}
+
+// banLocked escalates: the first ban is base, every repeat within the retention
+// window doubles it up to maxTTL.
+func (b *banStore) banLocked(st *ipState, reason string, now time.Time) {
+	st.strikes++
+	ttl := b.base
+	if shift := st.strikes - 1; shift > 0 {
+		if shift > 16 {
+			shift = 16
+		}
+		ttl = ttl << shift
+		if ttl <= 0 || ttl > b.maxTTL {
+			ttl = b.maxTTL
+		}
+	}
+	if ttl > b.maxTTL {
+		ttl = b.maxTTL
+	}
+	st.bannedUntil = now.Add(ttl)
+	st.reason = reason
+	st.rateHits = 0
+	st.authHits = 0
+	st.windowStart = now
+	b.total.Add(1)
+}
+
+func (b *banStore) Sweep() {
+	if !b.enabled {
+		return
+	}
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for k, st := range b.states {
+		switch {
+		case st.bannedUntil.IsZero():
+			if now.Sub(st.windowStart) >= b.window {
+				delete(b.states, k)
+			}
+		case !st.bannedUntil.After(now) && now.Sub(st.bannedUntil) >= banRetention:
+			delete(b.states, k)
+		}
+	}
+}
+
+func (b *banStore) Stats() map[string]any {
+	type row struct {
+		key     string
+		reason  string
+		strikes int
+		until   time.Time
+	}
+
+	now := time.Now()
+	b.mu.Lock()
+	tracked := len(b.states)
+	rows := make([]row, 0, 16)
+	for k, st := range b.states {
+		if !st.bannedUntil.After(now) {
+			continue
+		}
+		rows = append(rows, row{key: k, reason: st.reason, strikes: st.strikes, until: st.bannedUntil})
+	}
+	b.mu.Unlock()
+
+	sort.Slice(rows, func(i, j int) bool { return rows[i].until.After(rows[j].until) })
+	active := len(rows)
+	if len(rows) > 8 {
+		rows = rows[:8]
+	}
+	top := make([]map[string]any, 0, len(rows))
+	for _, r := range rows {
+		top = append(top, map[string]any{
+			"ip":      r.key,
+			"reason":  r.reason,
+			"strikes": r.strikes,
+			"until":   r.until.UTC().Format(time.RFC3339),
+		})
+	}
+
+	return map[string]any{
+		"enabled": b.enabled,
+		"active":  active,
+		"tracked": tracked,
+		"total":   b.total.Load(),
+		"top":     top,
 	}
 }
 
